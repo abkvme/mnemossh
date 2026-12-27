@@ -22,6 +22,7 @@ pub use crypto::keys::{
     KeyPair, generate_keypair_from_mnemonic, generate_new_keypair_with_mnemonic,
 };
 pub use crypto::mnemonic::{Mnemonic, MnemonicLength};
+pub use crypto::pq::{PQ_KEY_TYPE, PqKeyPair, derive_pq_seed};
 
 /// Main result type for the mnemossh library
 pub type Result<T> = std::result::Result<T, Error>;

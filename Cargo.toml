@@ -24,6 +24,8 @@ tiny-bip39 = "2.0.0"
 base64 = "0.23.1"
 rand = "0.10.2"
 sha2 = "0.11.0"
+hkdf = "0.13.0"
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "zeroize"] }
 md5 = "0.8.1"
 bcrypt-pbkdf = "0.11.0"
 aes = "0.9.3"

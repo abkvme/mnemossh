@@ -277,7 +277,7 @@ const AES_BLOCK_SIZE: usize = 16;
 const NONE_BLOCK_SIZE: usize = 8;
 
 /// Append a length-prefixed byte string, as defined by RFC 4251 section 5.
-fn put_string(buffer: &mut Vec<u8>, data: &[u8]) {
+pub(crate) fn put_string(buffer: &mut Vec<u8>, data: &[u8]) {
     buffer.extend_from_slice(&(data.len() as u32).to_be_bytes());
     buffer.extend_from_slice(data);
 }
@@ -320,8 +320,34 @@ fn format_openssh_private_key(
 ) -> Result<String> {
     let key_bytes = signing_key.to_bytes();
     let public_key_bytes = signing_key.verifying_key().to_bytes();
-    let key_type = "ssh-ed25519";
 
+    // Ed25519 private keys are stored as the seed followed by the public key.
+    let mut full_key = Vec::with_capacity(key_bytes.len() + public_key_bytes.len());
+    full_key.extend_from_slice(&key_bytes);
+    full_key.extend_from_slice(&public_key_bytes);
+    let result = format_openssh_private_key_raw(
+        "ssh-ed25519",
+        &public_key_bytes,
+        &full_key,
+        comment,
+        passphrase,
+    );
+    full_key.zeroize();
+    result
+}
+
+/// Encode any key type in the `openssh-key-v1` private key format.
+///
+/// `public_key_bytes` and `private_key_bytes` are the type-specific blobs OpenSSH stores
+/// as the two strings after the key type name. When a passphrase is supplied
+/// the private section is encrypted with `aes256-ctr`, keyed by bcrypt-pbkdf.
+pub(crate) fn format_openssh_private_key_raw(
+    key_type: &str,
+    public_key_bytes: &[u8],
+    private_key_bytes: &[u8],
+    comment: Option<&str>,
+    passphrase: Option<&str>,
+) -> Result<String> {
     // Pick the cipher and KDF up front; both the header and the padding depend on them.
     let (cipher_name, kdf_name, block_size) = if passphrase.is_some() {
         ("aes256-ctr", "bcrypt", AES_BLOCK_SIZE)
@@ -343,7 +369,7 @@ fn format_openssh_private_key(
     // Public key section, repeated verbatim inside the private section below.
     let mut pub_key_section = Vec::new();
     put_string(&mut pub_key_section, key_type.as_bytes());
-    put_string(&mut pub_key_section, &public_key_bytes);
+    put_string(&mut pub_key_section, public_key_bytes);
 
     // Private key section: two matching checkints let a decrypting reader tell
     // a wrong passphrase from a corrupt file.
@@ -352,14 +378,8 @@ fn format_openssh_private_key(
     priv_key_section.extend_from_slice(&checkint.to_be_bytes());
     priv_key_section.extend_from_slice(&checkint.to_be_bytes());
     put_string(&mut priv_key_section, key_type.as_bytes());
-    put_string(&mut priv_key_section, &public_key_bytes);
-
-    // Ed25519 private keys are stored as the seed followed by the public key.
-    let mut full_key = Vec::with_capacity(key_bytes.len() + public_key_bytes.len());
-    full_key.extend_from_slice(&key_bytes);
-    full_key.extend_from_slice(&public_key_bytes);
-    put_string(&mut priv_key_section, &full_key);
-    full_key.zeroize();
+    put_string(&mut priv_key_section, public_key_bytes);
+    put_string(&mut priv_key_section, private_key_bytes);
 
     put_string(&mut priv_key_section, comment.unwrap_or("").as_bytes());
 
