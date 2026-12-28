@@ -1,6 +1,6 @@
 [package]
 name = "mnemossh"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 authors = ["Ales Bykau <abkvme>"]
 description = "A library and CLI tool for generating post-quantum (ML-DSA-44 + Ed25519) and Ed25519 SSH keys from BIP-39 mnemonic phrases"

@@ -81,3 +81,84 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
+
+  # A real SSH login with keys MnemoSSH derives, against OpenSSH 10.6p2 built from the
+  # release tarball. Runs only inside this throwaway runner: a temporary sshd on
+  # 127.0.0.1, keys restored from the public BIP-39 test phrase, nothing kept.
+  openssh-login:
+    name: OpenSSH 10.6 login
+    runs-on: ubuntu-latest
+    env:
+      OPENSSH_VERSION: 10.6p2
+      OPENSSH_SHA256: 9ae44872090cf2f06b3cf9ff147e7f16f309671340763ed2f99248398ae29d5b
+      TEST_PHRASE: abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache OpenSSH build
+        id: ossh-cache
+        uses: actions/cache@v5
+        with:
+          path: ~/openssh
+          key: openssh-${{ env.OPENSSH_VERSION }}-${{ runner.os }}
+
+      - name: Build OpenSSH
+        if: steps.ossh-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential zlib1g-dev libssl-dev
+          curl -fsSLO "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-${OPENSSH_VERSION}.tar.gz"
+          echo "${OPENSSH_SHA256}  openssh-${OPENSSH_VERSION}.tar.gz" | sha256sum -c -
+          tar xzf "openssh-${OPENSSH_VERSION}.tar.gz"
+          cd "openssh-${OPENSSH_VERSION}"
+          ./configure --without-pam --without-selinux > /dev/null
+          make -j"$(nproc)" ssh ssh-keygen sshd sshd-session sshd-auth > /dev/null
+          mkdir -p ~/openssh
+          cp ssh ssh-keygen sshd sshd-session sshd-auth ~/openssh/
+
+      - name: Build mnemossh
+        run: cargo build --locked
+
+      - name: Log in with post-quantum and classic keys
+        run: |
+          set -euo pipefail
+          O=~/openssh
+          B="$PWD/target/debug/mnemossh"
+          W="$(mktemp -d)"
+          cd "$W"
+          "$B" restore "$TEST_PHRASE" -t all -o keys -c ci@mnemossh -p ""
+          $O/ssh-keygen -q -t mldsa44-ed25519 -N "" -f hostkey
+          cat keys/id_mldsa44_ed25519.pub keys/id_ed25519.pub > authorized_keys
+          chmod 600 authorized_keys
+          cat > sshd_config <<EOF
+          Port 2222
+          ListenAddress 127.0.0.1
+          HostKey $W/hostkey
+          AuthorizedKeysFile $W/authorized_keys
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          StrictModes no
+          PidFile $W/sshd.pid
+          SshdSessionPath $O/sshd-session
+          SshdAuthPath $O/sshd-auth
+          EOF
+          $O/sshd -f "$W/sshd_config" -E "$W/sshd.log"
+          sleep 1
+          for key in id_mldsa44_ed25519:ssh-mldsa44-ed25519 id_ed25519:ssh-ed25519; do
+            file="${key%%:*}"; alg="${key##*:}"
+            out="$($O/ssh -F /dev/null -p 2222 -i "keys/$file" -o IdentitiesOnly=yes \
+              -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o PubkeyAcceptedAlgorithms="$alg" -o BatchMode=yes \
+              "$(whoami)@127.0.0.1" 'echo LOGIN-OK')"
+            test "$out" = "LOGIN-OK"
+            echo "login with $alg: OK"
+          done
+          grep -E "Accepted publickey" "$W/sshd.log"
+          kill "$(cat "$W/sshd.pid")"
