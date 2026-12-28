@@ -4,101 +4,60 @@ use dialoguer::Password;
 use std::fs;
 use std::path::PathBuf;
 
-use crate::crypto::keys::generate_keypair_from_mnemonic;
+use super::commands::{choose_output, confirm_overwrite};
+use super::keytype::{
+    AnyKey, KeyKind, KeyTypeArg, default_existing_key_path, targets, warn_short_phrase_for_pq,
+};
 use crate::crypto::mnemonic::Mnemonic;
 use crate::utils::ensure_dir_exists;
-use crate::{Error, Result, default_ssh_key_path};
+use crate::{Error, Result};
 
-/// Restore an SSH key from a mnemonic phrase
+/// Restore a classic Ed25519 key from a mnemonic phrase.
+///
+/// Kept with its 0.1.x signature and behaviour for library users; the `mnemossh` binary calls
+/// [`restore_command_with_type`], whose default is the post-quantum key.
 pub fn restore_command(
     mnemonic_str: Option<&str>,
     output: Option<PathBuf>,
     comment: Option<&str>,
     passphrase: Option<&str>,
 ) -> Result<()> {
+    restore_command_with_type(
+        mnemonic_str,
+        output,
+        comment,
+        passphrase,
+        Some(KeyTypeArg::Ed25519),
+    )
+}
+
+/// Restore SSH key pair(s) from a mnemonic phrase. `key_type: None` means the default
+/// (post-quantum) and prints how to get back a key made by MnemoSSH 0.1.x.
+pub fn restore_command_with_type(
+    mnemonic_str: Option<&str>,
+    output: Option<PathBuf>,
+    comment: Option<&str>,
+    passphrase: Option<&str>,
+    key_type: Option<KeyTypeArg>,
+) -> Result<()> {
     let term = Term::stdout();
+    let defaulted = key_type.is_none();
+    let key_type = key_type.unwrap_or(KeyTypeArg::MlDsa44Ed25519);
 
     // Get the output path from command line or interactively
     let output_path = match output {
         Some(path) => path,
-        None => {
-            // User didn't specify path, use interactive mode
-            term.write_line(
-                "\nNo output path specified. Please select where to restore the SSH key:",
-            )?;
-
-            let default_path =
-                default_ssh_key_path().unwrap_or_else(|_| PathBuf::from("id_ed25519"));
-            let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let current_path = current_dir.join("id_ed25519");
-
-            term.write_line(&format!(
-                "  [0] Default SSH location: {}",
-                style(&default_path.display()).cyan()
-            ))?;
-            term.write_line(&format!(
-                "  [1] Current directory: {}",
-                style(&current_path.display()).cyan()
-            ))?;
-            term.write_line("  [2] Custom location")?;
-
-            let selection = dialoguer::Select::new()
-                .with_prompt("Select path option")
-                .default(0)
-                .items([
-                    "Default SSH location",
-                    "Current directory",
-                    "Custom location",
-                ])
-                .interact()?;
-
-            match selection {
-                0 => default_path,
-                1 => current_path,
-                2 => {
-                    let input = dialoguer::Input::<String>::new()
-                        .with_prompt("Enter custom path for SSH key")
-                        .interact_text()?;
-                    PathBuf::from(input)
-                }
-                _ => unreachable!(),
-            }
-        }
+        None => choose_output(&term, key_type, "restore")?,
     };
+    let targets = targets(key_type, &output_path);
 
-    // Check if the key files already exist and warn the user
-    let private_exists = output_path.exists();
-    let public_exists = output_path.with_extension("pub").exists();
+    confirm_overwrite(&term, &targets, "Key restoration was cancelled by the user")?;
 
-    if private_exists || public_exists {
-        let files_str = match (private_exists, public_exists) {
-            (true, true) => "Private and public key files",
-            (true, false) => "Private key file",
-            (false, true) => "Public key file",
-            _ => unreachable!(),
-        };
-
-        term.write_line(&format!(
-            "\n{} {} already exist at the specified location.",
-            style("Warning:").yellow().bold(),
-            files_str
-        ))?;
-
-        let confirm = dialoguer::Confirm::new()
-            .with_prompt("Do you want to overwrite the existing files?")
-            .default(false)
-            .interact()?;
-
-        if !confirm {
-            return Err(Error::UserCancelled(
-                "Key restoration was cancelled by the user".to_string(),
-            ));
+    // If output directories don't exist, create them
+    for (_, path) in &targets {
+        if let Some(parent) = path.parent() {
+            ensure_dir_exists(parent)?;
         }
-    }
-
-    // If output directory doesn't exist, create it
-    if let Some(parent) = output_path.parent() {
-        ensure_dir_exists(parent)?;
     }
 
     // Get passphrase interactively if not provided
@@ -162,35 +121,40 @@ pub fn restore_command(
         }
     };
 
-    // Generate the key pair from the mnemonic
-    let keypair =
-        generate_keypair_from_mnemonic(&mnemonic, comment.as_deref(), passphrase.as_deref())?;
+    if key_type.includes_pq() {
+        warn_short_phrase_for_pq(&term, mnemonic.phrase().split_whitespace().count())?;
+    }
 
-    // Save the key pair
-    let (private_path, public_path) = keypair.save_to_files(&output_path)?;
+    // Derive and save every requested key pair
+    for (kind, path) in &targets {
+        let keypair = AnyKey::derive(*kind, &mnemonic, comment.as_deref(), passphrase.as_deref())?;
+        let (private_path, public_path) = keypair.save_to_files(path)?;
 
-    term.write_line(&format!(
-        "\n{} Private key restored to: {}",
-        style("✓").green().bold(),
-        style(private_path.display()).cyan()
-    ))?;
+        term.write_line(&format!(
+            "\n{} Private key restored to: {}",
+            style("✓").green().bold(),
+            style(private_path.display()).cyan()
+        ))?;
 
-    term.write_line(&format!(
-        "{} Public key restored to: {}",
-        style("✓").green().bold(),
-        style(public_path.display()).cyan()
-    ))?;
+        term.write_line(&format!(
+            "{} Public key restored to: {}",
+            style("✓").green().bold(),
+            style(public_path.display()).cyan()
+        ))?;
 
-    // Display key fingerprints
-    term.write_line(&format!(
-        "\n{} Key fingerprints:",
-        style("🔑").cyan().bold()
-    ))?;
-    term.write_line(&format!("  {}", style(keypair.md5_fingerprint()).dim()))?;
-    term.write_line(&format!(
-        "  {}\n",
-        style(keypair.sha256_fingerprint()).dim()
-    ))?;
+        keypair.print_fingerprints(&term)?;
+    }
+
+    if defaulted {
+        term.write_line(&format!(
+            "{} {}\n",
+            style("ℹ").blue().bold(),
+            style(
+                "Key made with MnemoSSH 0.1.x? Use `mnemossh restore -t ed25519` to get it back."
+            )
+            .bold()
+        ))?;
+    }
 
     Ok(())
 }
@@ -198,8 +162,7 @@ pub fn restore_command(
 /// Verify that a key matches a mnemonic phrase
 pub fn verify_command(mnemonic_str: Option<&str>, key_path: Option<PathBuf>) -> Result<()> {
     let term = Term::stdout();
-    let key_path = key_path
-        .unwrap_or_else(|| default_ssh_key_path().unwrap_or_else(|_| PathBuf::from("id_ed25519")));
+    let key_path = key_path.unwrap_or_else(default_existing_key_path);
 
     // Get mnemonic phrase from command line or interactively
     let mnemonic_phrase = match mnemonic_str {
@@ -217,9 +180,6 @@ pub fn verify_command(mnemonic_str: Option<&str>, key_path: Option<PathBuf>) -> 
     // Parse the mnemonic phrase
     let mnemonic = Mnemonic::from_phrase(&mnemonic_phrase)?;
 
-    // Generate the key pair from the mnemonic
-    let expected_keypair = generate_keypair_from_mnemonic(&mnemonic, None, None)?;
-
     // Check if the key file exists
     if !key_path.exists() {
         return Err(Error::IoError(std::io::Error::new(
@@ -230,6 +190,10 @@ pub fn verify_command(mnemonic_str: Option<&str>, key_path: Option<PathBuf>) -> 
 
     // Read the public key from file
     let key_content = fs::read_to_string(key_path.with_extension("pub"))?;
+
+    // Derive the same kind of key the file holds
+    let kind = KeyKind::from_openssh_type(key_content.split_whitespace().next().unwrap_or(""))?;
+    let expected_keypair = AnyKey::derive(kind, &mnemonic, None, None)?;
 
     // Extract just the key portion (without comment) for comparison
     fn extract_key_without_comment(openssh_key: &str) -> &str {
@@ -257,19 +221,7 @@ pub fn verify_command(mnemonic_str: Option<&str>, key_path: Option<PathBuf>) -> 
             style(key_path.display()).cyan()
         ))?;
 
-        // Display key fingerprints
-        term.write_line(&format!(
-            "\n{} Key fingerprints:",
-            style("🔑").cyan().bold()
-        ))?;
-        term.write_line(&format!(
-            "  {}",
-            style(expected_keypair.md5_fingerprint()).dim()
-        ))?;
-        term.write_line(&format!(
-            "  {}\n",
-            style(expected_keypair.sha256_fingerprint()).dim()
-        ))?;
+        expected_keypair.print_fingerprints(&term)?;
     } else {
         term.write_line(&format!(
             "\n{} The key at {} does NOT match the provided mnemonic phrase.",
@@ -288,8 +240,7 @@ pub fn verify_command(mnemonic_str: Option<&str>, key_path: Option<PathBuf>) -> 
 /// Display information about an existing SSH key
 pub fn info_command(key_path: Option<PathBuf>) -> Result<()> {
     let term = Term::stdout();
-    let key_path = key_path
-        .unwrap_or_else(|| default_ssh_key_path().unwrap_or_else(|_| PathBuf::from("id_ed25519")));
+    let key_path = key_path.unwrap_or_else(default_existing_key_path);
 
     // Check if the public key file exists
     let public_key_path = key_path.with_extension("pub");

@@ -16,19 +16,23 @@ use crate::crypto::mnemonic::MnemonicLength;
 
 mod commands;
 mod commands_update;
+mod keytype;
 
 pub use commands::generate_command;
+pub use commands::generate_command_with_type;
 pub use commands::version_command;
 pub use commands_update::info_command;
 pub use commands_update::restore_command;
+pub use commands_update::restore_command_with_type;
 pub use commands_update::verify_command;
+pub use keytype::{ED25519_FILE, KeyTypeArg, PQ_FILE};
 
 /// CLI command structure
 #[derive(Parser, Debug)]
 #[clap(
     name = "mnemossh",
-    about = "Generate and manage Ed25519 SSH keys using BIP-39 mnemonic phrases",
-    long_about = "A utility for generating and managing Ed25519 SSH keys using BIP-39 mnemonic phrases. This allows you to backup and restore your SSH keys using a human-readable phrase, avoiding the need to securely store the private key file itself.",
+    about = "Generate and manage post-quantum and Ed25519 SSH keys using BIP-39 mnemonic phrases",
+    long_about = "A utility for generating and managing SSH keys using BIP-39 mnemonic phrases: post-quantum ssh-mldsa44-ed25519 keys (the default, OpenSSH 10.6+) and classic Ed25519 keys. This allows you to backup and restore your SSH keys using a human-readable phrase, avoiding the need to securely store the private key file itself.",
     author = "Ales Bykau <abkvme>",
     after_help = "For more information, visit: https://github.com/abkvme/mnemossh"
 )]
@@ -45,7 +49,7 @@ pub enum Commands {
         name = "generate",
         alias = "gen",
         about = "Generate a new mnemonic phrase and SSH key pair",
-        long_about = "Generate a new cryptographically secure mnemonic phrase and use it to derive an Ed25519 SSH key pair. The mnemonic phrase can be used to recover the SSH key if lost."
+        long_about = "Generate a new cryptographically secure mnemonic phrase and use it to derive an SSH key pair (post-quantum ssh-mldsa44-ed25519 by default, Ed25519 with -t ed25519). The mnemonic phrase can be used to recover the SSH key if lost."
     )]
     Generate {
         /// Output file for the private key (public key will be saved as <file>.pub)
@@ -79,6 +83,17 @@ pub enum Commands {
             long_help = "Save the generated mnemonic phrase to a file rather than printing it to the console. This is useful for storing the phrase securely, but take care to protect this file as anyone with access to it can recreate your SSH key."
         )]
         mnemonic_file: Option<PathBuf>,
+
+        /// Key type to create
+        #[clap(
+            short = 't',
+            long = "type",
+            value_enum,
+            value_name = "TYPE",
+            help = "Key type: mldsa44-ed25519 (post-quantum, default), ed25519 (classic), or all",
+            long_help = "Key type to create. mldsa44-ed25519 (the default) is the post-quantum hybrid of ML-DSA-44 and Ed25519 that OpenSSH 10.6 and newer accept (experimental in MnemoSSH until it has an RFC). ed25519 is the classic key, the one MnemoSSH 0.1.x made from the same phrase. all makes both; then --output names a directory that receives id_mldsa44_ed25519 and id_ed25519."
+        )]
+        key_type: Option<KeyTypeArg>,
     },
 
     /// Restore an SSH key from a mnemonic phrase
@@ -86,7 +101,7 @@ pub enum Commands {
         name = "restore",
         alias = "res",
         about = "Restore an SSH key from a mnemonic phrase",
-        long_about = "Recreate an Ed25519 SSH key pair from a previously generated BIP-39 mnemonic phrase. This allows you to recover your SSH key if you have the mnemonic phrase but lost the key file."
+        long_about = "Recreate an SSH key pair from a previously generated BIP-39 mnemonic phrase (post-quantum by default; keys made by MnemoSSH 0.1.x need -t ed25519). This allows you to recover your SSH key if you have the mnemonic phrase but lost the key file."
     )]
     Restore {
         /// The BIP-39 mnemonic phrase to restore from
@@ -109,6 +124,17 @@ pub enum Commands {
         /// Passphrase for encrypting the private key
         #[clap(short, long, value_name = "PASSPHRASE")]
         passphrase: Option<String>,
+
+        /// Key type to restore
+        #[clap(
+            short = 't',
+            long = "type",
+            value_enum,
+            value_name = "TYPE",
+            help = "Key type (keys from MnemoSSH 0.1.x: ed25519): mldsa44-ed25519 (post-quantum, default), ed25519 (classic), or all",
+            long_help = "Key type to restore. mldsa44-ed25519 (the default) is the post-quantum hybrid of ML-DSA-44 and Ed25519 that OpenSSH 10.6 and newer accept (experimental in MnemoSSH until it has an RFC). ed25519 is the classic key, the one MnemoSSH 0.1.x made from the same phrase. all makes both; then --output names a directory that receives id_mldsa44_ed25519 and id_ed25519."
+        )]
+        key_type: Option<KeyTypeArg>,
     },
 
     /// Verify that a key matches a mnemonic phrase
@@ -128,13 +154,13 @@ pub enum Commands {
         )]
         mnemonic: Option<String>,
 
-        /// The SSH key file to verify against (defaults to ~/.ssh/id_ed25519)
+        /// The SSH key file to verify against
         #[clap(
             short,
             long,
             value_name = "FILE",
-            help = "The SSH key file to verify against (defaults to ~/.ssh/id_ed25519)",
-            long_help = "Specify the path to the SSH key file to verify against the mnemonic phrase. If not specified, defaults to ~/.ssh/id_ed25519 or ./id_ed25519 if the default path can't be determined."
+            help = "The SSH key file to verify against (defaults to ~/.ssh/id_mldsa44_ed25519, else ~/.ssh/id_ed25519)",
+            long_help = "Specify the path to the SSH key file to verify against the mnemonic phrase. The key type is read from the file. If not specified, defaults to ~/.ssh/id_mldsa44_ed25519 if it exists, else ~/.ssh/id_ed25519."
         )]
         key: Option<PathBuf>,
     },
@@ -153,7 +179,7 @@ pub enum Commands {
             long,
             value_name = "FILE",
             help = "The SSH key file to display information about",
-            long_help = "Specify the path to the SSH key file. If not specified, defaults to ~/.ssh/id_ed25519."
+            long_help = "Specify the path to the SSH key file. If not specified, defaults to ~/.ssh/id_mldsa44_ed25519 if it exists, else ~/.ssh/id_ed25519."
         )]
         key: Option<PathBuf>,
     },
@@ -179,6 +205,7 @@ pub fn run() -> Result<()> {
             passphrase,
             length,
             mnemonic_file,
+            key_type,
         } => {
             // Convert length string to MnemonicLength if provided
             let mnemonic_length = if let Some(length_str) = length {
@@ -187,12 +214,13 @@ pub fn run() -> Result<()> {
                 None
             };
 
-            commands::generate_command(
+            commands::generate_command_with_type(
                 output.clone(),
                 comment.as_deref(),
                 passphrase.as_deref(),
                 mnemonic_length,
                 mnemonic_file.clone(),
+                key_type.unwrap_or(KeyTypeArg::MlDsa44Ed25519),
             )
         }
 
@@ -201,11 +229,13 @@ pub fn run() -> Result<()> {
             output,
             comment,
             passphrase,
-        } => commands_update::restore_command(
+            key_type,
+        } => commands_update::restore_command_with_type(
             mnemonic.as_deref(),
             output.clone(),
             comment.as_deref(),
             passphrase.as_deref(),
+            *key_type,
         ),
 
         Commands::Verify { mnemonic, key } => {

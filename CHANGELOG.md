@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-28
+
+### Added
+- **Post-quantum SSH keys.** `ssh-mldsa44-ed25519`, the ML-DSA-44 + Ed25519 hybrid that
+  OpenSSH 10.6 enables by default, derived from the same BIP-39 phrase through
+  HKDF-SHA512 (`mnemossh/v1/ssh-mldsa44-ed25519`, specified in the README). Written in
+  OpenSSH format, plain or passphrase-encrypted, checked against OpenSSH 10.6 in the tests.
+  Experimental until the IETF draft is an RFC.
+- `-t/--type mldsa44-ed25519|ed25519|all` for `generate` and `restore`; `all` writes both
+  keys into the directory given with `-o`.
+- `verify` and `info` recognise the key type from the file.
+
+### Changed
+- **The default key type is now post-quantum** (`~/.ssh/id_mldsa44_ed25519`). Classic keys
+  need `-t ed25519`. Plain `restore` prints how to get back a key made with 0.1.x.
+- `verify` and `info` default to `~/.ssh/id_mldsa44_ed25519` when it exists, else
+  `~/.ssh/id_ed25519`.
+- New post-quantum keys from 12 or 18 words print a warning; 24 words is the default.
+
+### Unchanged
+- Every existing phrase gives the same Ed25519 key as before (`-t ed25519`), locked by tests
+  against values produced by the released 0.1.14 binary. The library functions
+  `generate_command`, `restore_command` and `generate_keypair_from_mnemonic` still make
+  Ed25519 keys; the new behaviour is in `generate_command_with_type`,
+  `restore_command_with_type` and `PqKeyPair`.
+
 ## [0.1.14] - 2026-11-18
 
 ### Security

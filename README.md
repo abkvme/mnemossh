@@ -40,10 +40,36 @@ $ mnemossh restore "$(cat words.txt)" -o ~/.ssh/id_ed25519 -c alex@laptop -p ""
 - **Careful with secrets.** Key and phrase files are created `0600` in the same `open(2)` call,
   the private key can be encrypted with a passphrase, and there is no network code at all.
 
+## Post-quantum keys (new in 0.2.0)
+
+Since 0.2.0 MnemoSSH makes **post-quantum `ssh-mldsa44-ed25519` keys by default**: the
+hybrid of ML-DSA-44 (FIPS 204) and Ed25519 that OpenSSH 10.6 and newer accept out of the
+box. A signature is valid only if both halves verify, so the key stays at least as strong
+as Ed25519 even if ML-DSA were ever broken, and resists a quantum computer that would
+break Ed25519 alone.
+
+```bash
+mnemossh generate                       # post-quantum key -> ~/.ssh/id_mldsa44_ed25519
+mnemossh generate -t ed25519            # classic Ed25519 key -> ~/.ssh/id_ed25519
+mnemossh generate -t all                # both keys from one phrase
+mnemossh restore -t ed25519             # the key MnemoSSH 0.1.x made from your words
+```
+
+- **Your existing phrases keep working.** The words you saved with 0.1.x still give the
+  exact same Ed25519 key; ask for it with `-t ed25519`. Plain `restore` reminds you of this.
+- **One phrase, two keys.** The post-quantum key is derived from the same words through a
+  separate, versioned branch (see [Key Derivation](#key-derivation)), so `-t all` restores both.
+- **Where it works:** OpenSSH 10.6+ on both ends (Fedora 45, current OpenBSD, Homebrew
+  OpenSSH), GitLab. GitHub does not accept post-quantum SSH keys yet: use `-t ed25519` there.
+- **Experimental** until the IETF draft becomes an RFC. The key comes from seeds, not from the
+  algorithm name, so if OpenSSH renames the type again a later MnemoSSH re-creates the same key
+  from the same words.
+- New post-quantum keys default to 24 words (256 bits); 12 or 18 words work but print a warning.
+
 ## Features
 
 
-- **Generate SSH keys from mnemonic phrases**: Create Ed25519 SSH keys deterministically from BIP-39 mnemonic phrases
+- **Generate SSH keys from mnemonic phrases**: Create post-quantum `ssh-mldsa44-ed25519` (default) or classic Ed25519 SSH keys deterministically from BIP-39 mnemonic phrases
 - **Create new mnemonics**: Generate cryptographically secure mnemonic phrases (12, 18, or 24 words)
 - **Restore keys**: Easily recover your SSH keys from your saved mnemonic phrase
 - **Key fingerprints**: Display MD5 and SHA256 fingerprints in OpenSSH format for all key operations
@@ -257,10 +283,15 @@ Generate a new mnemonic phrase and SSH key pair.
 
 **Parameters:**
 
+- `-t, --type <TYPE>`: Key type
+  - `mldsa44-ed25519` (default): post-quantum hybrid key, default file `~/.ssh/id_mldsa44_ed25519`
+  - `ed25519`: classic key, default file `~/.ssh/id_ed25519`; the key MnemoSSH 0.1.x made
+  - `all`: both keys; `-o` then names a directory that receives `id_mldsa44_ed25519` and `id_ed25519`
+
 - `-o, --output <FILE>`: Output file for the private key (public key will be saved as `<file>.pub`)
   - If not specified, you'll be prompted interactively to choose:
-    - Default SSH location (`~/.ssh/id_ed25519`)
-    - Current directory (`./id_ed25519`)
+    - Default SSH location (`~/.ssh/id_mldsa44_ed25519`, or `~/.ssh/id_ed25519` with `-t ed25519`)
+    - Current directory (`./id_mldsa44_ed25519` or `./id_ed25519`)
     - Custom location (enter path)
   - Checks for existing files and prompts before overwriting
 
@@ -291,14 +322,19 @@ Restore an SSH key from a mnemonic phrase.
 
 **Parameters:**
 
+- `-t, --type <TYPE>`: Key type
+  - `mldsa44-ed25519` (default; plain `restore` also prints how to get a 0.1.x key back): post-quantum hybrid key, default file `~/.ssh/id_mldsa44_ed25519`
+  - `ed25519`: classic key, default file `~/.ssh/id_ed25519`; the key MnemoSSH 0.1.x made
+  - `all`: both keys; `-o` then names a directory that receives `id_mldsa44_ed25519` and `id_ed25519`
+
 - `<MNEMONIC>`: The BIP-39 mnemonic phrase to restore from (optional)
   - Should be 12, 18, or 24 words matching the original phrase
   - If not provided via command line, you'll be prompted to enter it interactively
 
 - `-o, --output <FILE>`: Output file for the private key (public key will be saved as `<file>.pub`)
   - If not specified, you'll be prompted interactively to choose:
-    - Default SSH location (`~/.ssh/id_ed25519`)
-    - Current directory (`./id_ed25519`)
+    - Default SSH location (`~/.ssh/id_mldsa44_ed25519`, or `~/.ssh/id_ed25519` with `-t ed25519`)
+    - Current directory (`./id_mldsa44_ed25519` or `./id_ed25519`)
     - Custom location (enter path)
   - Checks for existing files and prompts before overwriting
 
@@ -324,8 +360,8 @@ Verify that a key matches a mnemonic phrase.
 
 - `-k, --key <FILE>`: The SSH key file to verify against
   - If not specified, you'll be prompted interactively to choose:
-    - Default SSH location (`~/.ssh/id_ed25519`)
-    - Current directory (`./id_ed25519`)
+    - Default SSH location (`~/.ssh/id_mldsa44_ed25519`, or `~/.ssh/id_ed25519` with `-t ed25519`)
+    - Current directory (`./id_mldsa44_ed25519` or `./id_ed25519`)
     - Custom location (enter path)
   - The utility will check if this key was generated from the provided mnemonic phrase
 
@@ -440,6 +476,38 @@ print("ed25519 seed:", seed[:32].hex())
 
 Feeding those 32 bytes to any Ed25519 implementation yields the same key
 `mnemossh` writes for that phrase.
+
+### Post-quantum key (`ssh-mldsa44-ed25519`, since 0.2.0)
+
+```
+seed     = as above (64 bytes)
+okm      = HKDF-SHA512(salt = "mnemossh",
+                       ikm  = seed,                               # all 64 bytes
+                       info = "mnemossh/v1/ssh-mldsa44-ed25519",
+                       L    = 64)
+mldsa_seed   = okm[0..32]    -> ML-DSA-44.KeyGen_internal (FIPS 204, Algorithm 6)
+ed25519_seed = okm[32..64]   -> Ed25519 key (RFC 8032)
+private key  = mldsa_seed || ed25519_seed    # the 64 bytes OpenSSH stores
+public key   = mldsa_pk (1312 bytes) || ed25519_pk (32 bytes)
+```
+
+The label is frozen: every future release derives the same key from the same words. The
+Ed25519 half differs from the classic key above, as the composite signature draft requires.
+Check values for the all-`abandon`/`art` 24-word test phrase:
+
+```bash
+python3 -c '
+import hashlib, hmac
+phrase = " ".join(["abandon"] * 23 + ["art"])
+seed = hashlib.pbkdf2_hmac("sha512", phrase.encode(), b"mnemonic", 2048, 64)
+prk = hmac.new(b"mnemossh", seed, "sha512").digest()
+okm = hmac.new(prk, b"mnemossh/v1/ssh-mldsa44-ed25519\x01", "sha512").digest()
+print("mldsa_seed:  ", okm[:32].hex())   # 1f8acee38fccb2cd...
+print("ed25519_seed:", okm[32:].hex())   # a9462919eb05a3dc...
+'
+```
+
+The resulting key has fingerprint `SHA256:FfV1KB6MMKrWTYbC2w3NW92D5k5BuJfWSpi9EyprFIs`.
 
 ## Security Considerations
 

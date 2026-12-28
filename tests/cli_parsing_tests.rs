@@ -42,6 +42,7 @@ fn test_parse_generate_with_every_option() {
             passphrase,
             length,
             mnemonic_file,
+            ..
         } => {
             assert_eq!(output, Some(PathBuf::from("/tmp/key")));
             assert_eq!(comment.as_deref(), Some("alice@example.com"));
@@ -88,6 +89,7 @@ fn test_parse_generate_without_options() {
             passphrase,
             length,
             mnemonic_file,
+            ..
         } => {
             assert!(output.is_none());
             assert!(comment.is_none());
@@ -119,6 +121,7 @@ fn test_parse_restore() {
             output,
             comment,
             passphrase,
+            ..
         } => {
             assert_eq!(mnemonic.as_deref(), Some("abandon abandon about"));
             assert_eq!(output, Some(PathBuf::from("/tmp/restored")));

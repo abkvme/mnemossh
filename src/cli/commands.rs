@@ -7,12 +7,15 @@ use dialoguer::Password;
 use std::path::PathBuf;
 use time::OffsetDateTime;
 
-use crate::crypto::keys::generate_new_keypair_with_mnemonic;
-use crate::crypto::mnemonic::MnemonicLength;
+use super::keytype::{AnyKey, KeyKind, KeyTypeArg, ssh_dir, targets, warn_short_phrase_for_pq};
+use crate::crypto::mnemonic::{Mnemonic, MnemonicLength};
 use crate::utils::ensure_dir_exists;
-use crate::{Error, Result, default_ssh_key_path};
+use crate::{Error, Result};
 
-/// Generate a new mnemonic phrase and SSH key pair
+/// Generate a new mnemonic phrase and a classic Ed25519 key pair.
+///
+/// Kept with its 0.1.x signature and behaviour for library users; the `mnemossh` binary calls
+/// [`generate_command_with_type`], whose default is the post-quantum key.
 pub fn generate_command(
     output: Option<PathBuf>,
     comment: Option<&str>,
@@ -20,61 +23,80 @@ pub fn generate_command(
     mnemonic_length: Option<MnemonicLength>,
     mnemonic_file: Option<PathBuf>,
 ) -> Result<()> {
-    let term = Term::stdout();
+    generate_command_with_type(
+        output,
+        comment,
+        passphrase,
+        mnemonic_length,
+        mnemonic_file,
+        KeyTypeArg::Ed25519,
+    )
+}
 
-    // Get the output path from command line or interactively
-    let output_path = match output {
-        Some(path) => path,
-        None => {
-            // User didn't specify path, use interactive mode
-            term.write_line(
-                "\nNo output path specified. Please select where to save the SSH key:",
-            )?;
-
-            let default_path =
-                default_ssh_key_path().unwrap_or_else(|_| PathBuf::from("id_ed25519"));
-            let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let current_path = current_dir.join("id_ed25519");
-
-            term.write_line(&format!(
-                "  [0] Default SSH location: {}",
-                style(&default_path.display()).cyan()
-            ))?;
-            term.write_line(&format!(
-                "  [1] Current directory: {}",
-                style(&current_path.display()).cyan()
-            ))?;
-            term.write_line("  [2] Custom location")?;
-
-            let selection = dialoguer::Select::new()
-                .with_prompt("Select path option")
-                .default(0)
-                .items([
-                    "Default SSH location",
-                    "Current directory",
-                    "Custom location",
-                ])
-                .interact()?;
-
-            match selection {
-                0 => default_path,
-                1 => current_path,
-                2 => {
-                    let input = dialoguer::Input::<String>::new()
-                        .with_prompt("Enter custom path for SSH key")
-                        .interact_text()?;
-                    PathBuf::from(input)
-                }
-                _ => unreachable!(),
-            }
+/// Ask where to save: a file for one key type, a directory for `all`.
+pub(crate) fn choose_output(term: &Term, key_type: KeyTypeArg, verb: &str) -> Result<PathBuf> {
+    let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let ssh = ssh_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (default_path, current_path, what) = match key_type {
+        KeyTypeArg::All => (ssh, current_dir, "directory for the SSH keys"),
+        _ => {
+            let name = key_type.kinds()[0].default_file();
+            (
+                ssh.join(name),
+                current_dir.join(name),
+                "path for the SSH key",
+            )
         }
     };
 
-    // Check if the key files already exist and warn the user
-    let private_exists = output_path.exists();
-    let public_exists = output_path.with_extension("pub").exists();
+    term.write_line(&format!(
+        "\nNo output path specified. Please select where to {verb} the SSH key:"
+    ))?;
+    term.write_line(&format!(
+        "  [0] Default SSH location: {}",
+        style(&default_path.display()).cyan()
+    ))?;
+    term.write_line(&format!(
+        "  [1] Current directory: {}",
+        style(&current_path.display()).cyan()
+    ))?;
+    term.write_line("  [2] Custom location")?;
 
-    if private_exists || public_exists {
+    let selection = dialoguer::Select::new()
+        .with_prompt("Select path option")
+        .default(0)
+        .items([
+            "Default SSH location",
+            "Current directory",
+            "Custom location",
+        ])
+        .interact()?;
+
+    Ok(match selection {
+        0 => default_path,
+        1 => current_path,
+        2 => {
+            let input = dialoguer::Input::<String>::new()
+                .with_prompt(format!("Enter custom {what}"))
+                .interact_text()?;
+            PathBuf::from(input)
+        }
+        _ => unreachable!(),
+    })
+}
+
+/// Stop unless the user agrees to overwrite key files that already exist.
+pub(crate) fn confirm_overwrite(
+    term: &Term,
+    targets: &[(KeyKind, PathBuf)],
+    cancelled: &str,
+) -> Result<()> {
+    for (_, path) in targets {
+        let private_exists = path.exists();
+        let public_exists = path.with_extension("pub").exists();
+        if !(private_exists || public_exists) {
+            continue;
+        }
         let files_str = match (private_exists, public_exists) {
             (true, true) => "Private and public key files",
             (true, false) => "Private key file",
@@ -83,9 +105,10 @@ pub fn generate_command(
         };
 
         term.write_line(&format!(
-            "\n{} {} already exist at the specified location.",
+            "\n{} {} already exist at {}.",
             style("Warning:").yellow().bold(),
-            files_str
+            files_str,
+            style(path.display()).cyan()
         ))?;
 
         let confirm = dialoguer::Confirm::new()
@@ -94,15 +117,37 @@ pub fn generate_command(
             .interact()?;
 
         if !confirm {
-            return Err(Error::UserCancelled(
-                "Key generation was cancelled by the user".to_string(),
-            ));
+            return Err(Error::UserCancelled(cancelled.to_string()));
         }
     }
+    Ok(())
+}
 
-    // If output directory doesn't exist, create it
-    if let Some(parent) = output_path.parent() {
-        ensure_dir_exists(parent)?;
+/// Generate a new mnemonic phrase and SSH key pair(s) of the given type.
+pub fn generate_command_with_type(
+    output: Option<PathBuf>,
+    comment: Option<&str>,
+    passphrase: Option<&str>,
+    mnemonic_length: Option<MnemonicLength>,
+    mnemonic_file: Option<PathBuf>,
+    key_type: KeyTypeArg,
+) -> Result<()> {
+    let term = Term::stdout();
+
+    // Get the output path from command line or interactively
+    let output_path = match output {
+        Some(path) => path,
+        None => choose_output(&term, key_type, "save")?,
+    };
+    let targets = targets(key_type, &output_path);
+
+    confirm_overwrite(&term, &targets, "Key generation was cancelled by the user")?;
+
+    // If output directories don't exist, create them
+    for (_, path) in &targets {
+        if let Some(parent) = path.parent() {
+            ensure_dir_exists(parent)?;
+        }
     }
 
     // Get passphrase interactively if not provided
@@ -139,7 +184,13 @@ pub fn generate_command(
         Some(length) => length,
         None => {
             term.write_line("\nPlease select the mnemonic phrase length:")?;
-            term.write_line("  [0] 24 words (highest security, 256 bits of entropy)")?;
+            if key_type.includes_pq() {
+                term.write_line(
+                    "  [0] 24 words (highest security, 256 bits of entropy, recommended for post-quantum keys)",
+                )?;
+            } else {
+                term.write_line("  [0] 24 words (highest security, 256 bits of entropy)")?;
+            }
             term.write_line("  [1] 18 words (high security, 192 bits of entropy)")?;
             term.write_line("  [2] 12 words (standard security, 128 bits of entropy)")?;
 
@@ -157,6 +208,10 @@ pub fn generate_command(
             }
         }
     };
+
+    if key_type.includes_pq() {
+        warn_short_phrase_for_pq(&term, mnemonic_length.word_count())?;
+    }
 
     // Get comment interactively if not provided
     let comment = match comment {
@@ -176,38 +231,27 @@ pub fn generate_command(
         }
     };
 
-    // Generate new mnemonic and key pair
-    let (mnemonic, keypair) = generate_new_keypair_with_mnemonic(
-        mnemonic_length,
-        comment.as_deref(),
-        passphrase.as_deref(),
-    )?;
+    // Generate the mnemonic, then every requested key pair from it
+    let mnemonic = Mnemonic::new(mnemonic_length)?;
 
-    // Save the key pair
-    let (private_path, public_path) = keypair.save_to_files(&output_path)?;
+    for (kind, path) in &targets {
+        let keypair = AnyKey::derive(*kind, &mnemonic, comment.as_deref(), passphrase.as_deref())?;
+        let (private_path, public_path) = keypair.save_to_files(path)?;
 
-    term.write_line(&format!(
-        "\n{} Private key saved to: {}",
-        style("✓").green().bold(),
-        style(private_path.display()).cyan()
-    ))?;
+        term.write_line(&format!(
+            "\n{} Private key saved to: {}",
+            style("✓").green().bold(),
+            style(private_path.display()).cyan()
+        ))?;
 
-    term.write_line(&format!(
-        "{} Public key saved to: {}",
-        style("✓").green().bold(),
-        style(public_path.display()).cyan()
-    ))?;
+        term.write_line(&format!(
+            "{} Public key saved to: {}",
+            style("✓").green().bold(),
+            style(public_path.display()).cyan()
+        ))?;
 
-    // Display key fingerprints
-    term.write_line(&format!(
-        "\n{} Key fingerprints:",
-        style("🔑").cyan().bold()
-    ))?;
-    term.write_line(&format!("  {}", style(keypair.md5_fingerprint()).dim()))?;
-    term.write_line(&format!(
-        "  {}\n",
-        style(keypair.sha256_fingerprint()).dim()
-    ))?;
+        keypair.print_fingerprints(&term)?;
+    }
 
     // Save or display the mnemonic phrase
     if let Some(mnemonic_path) = mnemonic_file {
@@ -233,11 +277,7 @@ pub fn generate_command(
         term.write_line(&format!(
             "{} Your mnemonic phrase ({} words):",
             style("✓").green().bold(),
-            match mnemonic_length {
-                MnemonicLength::Words12 => "12",
-                MnemonicLength::Words18 => "18",
-                MnemonicLength::Words24 => "24",
-            }
+            mnemonic_length.word_count()
         ))?;
 
         term.write_line(&format!(
