@@ -59,8 +59,8 @@ mnemossh restore -t ed25519             # the key MnemoSSH 0.1.x made from your 
   exact same Ed25519 key; ask for it with `-t ed25519`. Plain `restore` reminds you of this.
 - **One phrase, two keys.** The post-quantum key is derived from the same words through a
   separate, versioned branch (see [Key Derivation](#key-derivation)), so `-t all` restores both.
-- **Where it works:** OpenSSH 10.6+ on both ends (Fedora 45, current OpenBSD, Homebrew
-  OpenSSH), GitLab. GitHub does not accept post-quantum SSH keys yet: use `-t ed25519` there.
+- **Where it works:** OpenSSH 10.6+ on both ends (Fedora 45, Arch, Alpine edge,
+  Homebrew `openssh`; Ubuntu 26.04 ships 10.2, too old), GitLab. GitHub does not accept post-quantum SSH keys yet: use `-t ed25519` there.
 - **Experimental** until the IETF draft becomes an RFC. The key comes from seeds, not from the
   algorithm name, so if OpenSSH renames the type again a later MnemoSSH re-creates the same key
   from the same words.
