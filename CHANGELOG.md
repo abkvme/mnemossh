@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2027-01-01
+
+### Security
+- Dependency update: `curve25519-dalek` 5.1.0 fixes RUSTSEC-2026-0620 (wrong results from
+  scalar multiplication in the AVX-512 backend). Release builds never used that backend; only
+  a `cargo install` with `-C target-cpu=native` on an AVX-512 CPU could pick it.
+- `serde` 1.0.230 replaces 1.0.229, which was yanked upstream. `cargo audit` is clean again.
+  No behaviour or API change.
+
 ## [0.2.1] - 2026-12-28
 
 ### Added
